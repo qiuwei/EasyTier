@@ -38,6 +38,11 @@ pub struct Peer {
 
     default_conn_id: Arc<AtomicCell<PeerConnId>>,
     default_conn_id_clear_task: ScopedTask<()>,
+
+    // Serializes concurrent `add_peer_conn` calls for this Peer so the
+    // displacement-of-prior-conns step can't race when two accepts for the
+    // same peer arrive simultaneously.
+    add_conn_lock: tokio::sync::Mutex<()>,
 }
 
 impl Peer {
@@ -115,16 +120,53 @@ impl Peer {
             shutdown_notifier,
             default_conn_id,
             default_conn_id_clear_task,
+            add_conn_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     pub async fn add_peer_conn(&self, mut conn: PeerConn) {
+        // Serialize concurrent additions for this Peer. Two near-simultaneous
+        // accepts for the same dst_peer_id would otherwise both end up
+        // retained in `self.conns` because the displacement loop below runs
+        // unsynchronized.
+        let _add_lock = self.add_conn_lock.lock().await;
+
         let close_notifier = conn.get_close_notifier();
         let conn_info = conn.get_conn_info();
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
-        self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        let new_conn_id = conn.get_conn_id();
+        self.conns.insert(new_conn_id, Arc::new(conn));
+
+        // Displace any prior PeerConn for this same logical peer. A Peer
+        // represents one remote node, so multiple live tunnels are always a
+        // duplicate-on-reconnect (e.g., peer NAT mapping rolled, peer process
+        // restarted, periodic latency-first probe re-dialed). Without this,
+        // every reconnect leaks a PeerConn whose pingpong task keeps the
+        // underlying socket alive in the kernel, eventually exhausting FDs.
+        //
+        // We trigger close on the prior conns and let the existing
+        // close_event_listener task (spawned in Peer::new) do the actual
+        // removal — that path already emits PeerConnRemoved. Doing the remove
+        // ourselves would skip the event and risk racing the listener.
+        for kv in self.conns.iter() {
+            let old_id = *kv.key();
+            if old_id != new_conn_id {
+                tracing::info!(
+                    peer_id = ?self.peer_node_id,
+                    displaced = ?old_id,
+                    new = ?new_conn_id,
+                    "displacing stale peer conn replaced by new conn",
+                );
+                kv.value().get_close_notifier().notify_close();
+            }
+        }
+
+        // Point select_conn at the new conn immediately so it doesn't pick a
+        // soon-to-close one. select_conn already falls through to a latency
+        // scan if the default isn't in the map, so this is just a hint.
+        self.default_conn_id.store(new_conn_id);
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -230,11 +272,19 @@ impl Drop for Peer {
 #[cfg(test)]
 mod tests {
 
+    use std::sync::Arc;
+
     use tokio::time::timeout;
 
     use crate::{
-        common::{global_ctx::tests::get_mock_global_ctx, new_peer_id},
-        peers::{create_packet_recv_chan, peer_conn::PeerConn},
+        common::{
+            global_ctx::{tests::get_mock_global_ctx, ArcGlobalCtx},
+            new_peer_id, PeerId,
+        },
+        peers::{
+            create_packet_recv_chan,
+            peer_conn::{PeerConn, PeerConnId},
+        },
         tunnel::ring::create_ring_tunnel_pair,
     };
 
@@ -286,5 +336,109 @@ mod tests {
 
         println!("wait for close handler");
         close_handler.await.unwrap().unwrap();
+    }
+
+    // Helper for the displacement tests: produce a client+server `PeerConn`
+    // pair that has successfully handshaken. Caller must keep BOTH conns alive
+    // for the duration of the test — dropping the server side tears down the
+    // ring tunnel and causes the client side's recv loop to fail, which would
+    // fire the close path independently of the displacement logic we're
+    // testing.
+    async fn make_handshaked_conn_pair(
+        local_peer_id: PeerId,
+        remote_peer_id: PeerId,
+        global_ctx: ArcGlobalCtx,
+    ) -> (PeerConn, PeerConn) {
+        let (client_tunnel, server_tunnel) = create_ring_tunnel_pair();
+        let mut client_conn =
+            PeerConn::new(local_peer_id, global_ctx.clone(), client_tunnel);
+        let mut server_conn = PeerConn::new(remote_peer_id, global_ctx, server_tunnel);
+        let (c, s) = tokio::join!(
+            client_conn.do_handshake_as_client(),
+            server_conn.do_handshake_as_server()
+        );
+        c.unwrap();
+        s.unwrap();
+        (client_conn, server_conn)
+    }
+
+    #[tokio::test]
+    async fn displaces_prior_conn_for_same_peer() {
+        // Verifies the fix for the central-node FD leak: when a second
+        // PeerConn for the same logical peer is added, the first one is
+        // signaled to close and eventually removed by the close_event_listener.
+        let (packet_send, _packet_recv) = create_packet_recv_chan();
+        let global_ctx = get_mock_global_ctx();
+        let local_peer_id = new_peer_id();
+        let remote_peer_id = new_peer_id();
+        let peer = Peer::new(remote_peer_id, packet_send, global_ctx.clone());
+
+        let (conn1, _server1) =
+            make_handshaked_conn_pair(local_peer_id, remote_peer_id, global_ctx.clone()).await;
+        let conn1_id = conn1.get_conn_id();
+
+        let (conn2, _server2) =
+            make_handshaked_conn_pair(local_peer_id, remote_peer_id, global_ctx.clone()).await;
+        let conn2_id = conn2.get_conn_id();
+        assert_ne!(conn1_id, conn2_id);
+
+        peer.add_peer_conn(conn1).await;
+        assert_eq!(peer.list_peer_conns().await.len(), 1);
+
+        peer.add_peer_conn(conn2).await;
+
+        // The close_event_listener runs asynchronously; wait for the map to
+        // converge to a single entry, the second one.
+        timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let conns = peer.list_peer_conns().await;
+                if conns.len() == 1 {
+                    let only_id: PeerConnId = conns[0].conn_id.parse().unwrap();
+                    if only_id == conn2_id {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("conns did not converge to a single entry (the new one)");
+
+        // default_conn_id should also point at the survivor.
+        assert_eq!(peer.get_default_conn_id(), conn2_id);
+    }
+
+    #[tokio::test]
+    async fn concurrent_adds_for_same_peer_keep_one() {
+        // The add_conn_lock must serialize two simultaneous add_peer_conn
+        // calls so that no matter which order they complete in, exactly one
+        // PeerConn ends up retained.
+        let (packet_send, _packet_recv) = create_packet_recv_chan();
+        let global_ctx = get_mock_global_ctx();
+        let local_peer_id = new_peer_id();
+        let remote_peer_id = new_peer_id();
+        let peer = Arc::new(Peer::new(remote_peer_id, packet_send, global_ctx.clone()));
+
+        let (conn1, _server1) =
+            make_handshaked_conn_pair(local_peer_id, remote_peer_id, global_ctx.clone()).await;
+        let (conn2, _server2) =
+            make_handshaked_conn_pair(local_peer_id, remote_peer_id, global_ctx.clone()).await;
+
+        let peer_a = peer.clone();
+        let peer_b = peer.clone();
+        let (a, b) = tokio::join!(
+            tokio::spawn(async move { peer_a.add_peer_conn(conn1).await }),
+            tokio::spawn(async move { peer_b.add_peer_conn(conn2).await }),
+        );
+        a.unwrap();
+        b.unwrap();
+
+        timeout(std::time::Duration::from_secs(5), async {
+            while peer.list_peer_conns().await.len() != 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("conns did not converge to exactly one after concurrent adds");
     }
 }

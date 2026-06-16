@@ -66,7 +66,7 @@ impl PeerConnCloseNotify {
         }
     }
 
-    fn notify_close(&self) {
+    pub(crate) fn notify_close(&self) {
         self.sender.lock().unwrap().take();
     }
 
