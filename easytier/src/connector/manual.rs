@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use tokio::{
     sync::{
         broadcast::{error::RecvError, Receiver},
@@ -55,7 +55,11 @@ struct ConnectorManagerData {
     connectors: ConnectorMap,
     reconnecting: DashSet<String>,
     peer_manager: Weak<PeerManager>,
-    alive_conn_urls: Arc<DashSet<String>>,
+    // Tracks how many live client-side connections exist for each remote URL.
+    // A URL is considered alive as long as its count is > 0. Using a count
+    // instead of a plain set prevents PeerConnRemoved(S1) from marking the URL
+    // dead when a second connection S2 to the same remote is still open.
+    alive_conn_urls: Arc<DashMap<String, u32>>,
     // user removed connector urls
     removed_conn_urls: Arc<DashSet<String>>,
     net_ns: NetNS,
@@ -80,7 +84,7 @@ impl ManualConnectorManager {
                 connectors,
                 reconnecting: DashSet::new(),
                 peer_manager: Arc::downgrade(&peer_manager),
-                alive_conn_urls: Arc::new(DashSet::new()),
+                alive_conn_urls: Arc::new(DashMap::new()),
                 removed_conn_urls: Arc::new(DashSet::new()),
                 net_ns: global_ctx.net_ns.clone(),
                 global_ctx,
@@ -196,7 +200,7 @@ impl ManualConnectorManager {
                             .unwrap_or_default()
                             .to_string()
                     }) {
-                        data.alive_conn_urls.insert(x);
+                        data.alive_conn_urls.entry(x).and_modify(|c| *c += 1).or_insert(1);
                     }
                     continue;
                 }
@@ -257,7 +261,10 @@ impl ManualConnectorManager {
                     return;
                 }
                 let addr = conn_info.tunnel.as_ref().unwrap().remote_addr.clone();
-                data.alive_conn_urls.insert(addr.unwrap().to_string());
+                data.alive_conn_urls
+                    .entry(addr.unwrap().to_string())
+                    .and_modify(|c| *c += 1)
+                    .or_insert(1);
                 tracing::warn!("peer conn added: {:?}", conn_info);
             }
 
@@ -266,7 +273,18 @@ impl ManualConnectorManager {
                     return;
                 }
                 let addr = conn_info.tunnel.as_ref().unwrap().remote_addr.clone();
-                data.alive_conn_urls.remove(&addr.unwrap().to_string());
+                let url = addr.unwrap().to_string();
+                use dashmap::mapref::entry::Entry;
+                match data.alive_conn_urls.entry(url) {
+                    Entry::Occupied(mut e) => {
+                        if *e.get() <= 1 {
+                            e.remove();
+                        } else {
+                            *e.get_mut() -= 1;
+                        }
+                    }
+                    Entry::Vacant(_) => {}
+                }
                 tracing::warn!("peer conn removed: {:?}", conn_info);
             }
 
@@ -300,7 +318,7 @@ impl ManualConnectorManager {
         let all_urls: BTreeSet<String> = data.connectors.iter().map(|x| x.key().clone()).collect();
         let mut ret = BTreeSet::new();
         for url in all_urls.iter() {
-            if !data.alive_conn_urls.contains(url) {
+            if !data.alive_conn_urls.contains_key(url) {
                 ret.insert(url.clone());
             }
         }
